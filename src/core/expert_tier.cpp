@@ -1155,6 +1155,11 @@ void ExpertTier::land(int layer) {
 }
 
 void ExpertTier::land_all() {
+    if (peer_after_ != nullptr) {
+        if (const cudaError_t ce = cudaEventSynchronize(peer_after_); ce != cudaSuccess)
+            basalt::log::error(s_.area.c_str(), "tier land_all second card wait: %s", cudaGetErrorString(ce));
+        peer_after_ = nullptr;
+    }
     issue(-1, kAllPieces);
     for (const Pending& p : pending_) {
         if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
@@ -1686,17 +1691,18 @@ void ExpertTier::issue(int layer, int pieces) {
 }
 
 void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
-    bool main = false, far = false;
-    for (const Queued& q : queue_) main = main || q.p.layer == layer;
-    for (const PeerMove& m : peer_moves_) far = far || (m.layer == layer && m.in_off < m.in_bytes);
-    if (!main && !far) return;
+    // A second card's copy that waits for the main card holds that card's queue on HIP, and with it the rows the main card
+    // waits for: its moves stay queued until land_all, which waits for `ev` first.
+    for (const PeerMove& m : peer_moves_)
+        if (m.layer == layer && m.in_off < m.in_bytes) peer_after_ = ev;
+    if (std::none_of(queue_.begin(), queue_.end(), [&](const Queued& q) { return q.p.layer == layer; })) return;
     cudaStreamWaitEvent(copy_stream_, ev, 0);
     cudaStreamWaitEvent(out_stream_, ev, 0);
-    if (far) peer_for(layer)->copies_after(ev);
     gap_marked_ = false;
-    if (far) issue_peer(layer, 0);
-    if (!main) return;
+    std::vector<PeerMove> held;
+    held.swap(peer_moves_);
     issue(layer, 0);
+    held.swap(peer_moves_);
 }
 
 void ExpertTier::pump(int layer, int pieces) {

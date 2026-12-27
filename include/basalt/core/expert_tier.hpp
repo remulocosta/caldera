@@ -279,7 +279,8 @@ public:
     /// go out whole and land.
     void mark_gap(cudaStream_t main);
     void pump(int layer, int pieces);
-    /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
+    /// `layer`'s queued promotions go out whole once `ev` (an event of any card) is reached, its second card moves when
+    /// they land (settle), after `ev`; call it in layer order, with events of one stream:
     /// a model whose windows read the places from tables of their own, which keep the experts where they were until
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
     void issue_after(int layer, cudaEvent_t ev);
@@ -542,6 +543,7 @@ private:
     std::vector<Pending> pending_;          ///< issued copies not landed yet
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
+    cudaEvent_t peer_after_ = nullptr;      ///< issue_after's last event with second card moves behind it; land_all waits for it
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
     std::vector<cudaEvent_t> events_;       ///< [event] behind a copy's last piece in
     std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
