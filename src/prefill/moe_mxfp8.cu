@@ -5,9 +5,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-#if defined(BASALT_MXFP4_WMMA_GFX1101)
 #include "moe_mxfp8_w4_dispatch.hpp"
-#endif
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1002,6 +1000,174 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_128_kernel(Pr
 #endif
 }
 
+// Native gfx12 FP8 WMMA kernel for the plain product of MXFP4 weights (W4A8) and for the squared-ReLU MXFP8 epilogue of
+// MXFP4 and MXFP8 weights:
+// - 128 threads = 4 warps, each 32 tokens x 32 weight rows; BM=32 tokens (3 or 4 tiles a block), BN=128, BK=64
+// - every FP4 (E2M1) value is an exact E4M3 value, so the codes are widened while loading and the block scales are
+//   applied to each 32-value partial sum, as the scalar kernel does
+struct __attribute__((packed)) MXGPacked4 { uint32_t v[4]; };   // 16 bytes at any address
+using MXGPacked4Ptr = const MXGPacked4 __attribute__((address_space(1)))*;
+using detail::kGfx12Cols;
+using detail::kGfx12Depth;
+using detail::kGfx12Rows;
+
+__device__ __forceinline__ uint32_t e2m1x4_to_e4m3x4(uint32_t q) {   // one code in the low nibble of each byte
+    return __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, q & 0x07070707u) | ((q & 0x08080808u) << 4);
+}
+
+template <bool W4, bool Relu2>
+__global__ __launch_bounds__(128) void moe_mx_run_wmma_gfx12_kernel(Product p) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int kBlock = W4 ? kBlockTokensW4 : kBlockTokens, kTiles = kBlock / kGfx12Rows;
+    const int blk = (int) blockIdx.y / kTiles;
+    if (blk >= p.blk_off[p.n]) return;
+    int lo = 0, hi = p.n - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (p.blk_off[mid] <= blk) lo = mid;
+        else hi = mid - 1;
+    }
+    const int e = lo;
+    const int32_t row_base = p.bounds[e] + (blk - p.blk_off[e]) * kBlock + ((int) blockIdx.y % kTiles) * kGfx12Rows;
+    const int32_t tile_rows = min(kGfx12Rows, p.bounds[e + 1] - row_base);
+    if (tile_rows <= 0) return;
+
+    alignas(16) __shared__ uint8_t sa[32][80];
+    alignas(16) __shared__ uint8_t sw[128][80];
+    __shared__ float sa_sc[32][2];
+    __shared__ float sw_sc[128][2];
+
+    const int tid = (int) threadIdx.x, wn = tid >> 5, lane = tid & 31;
+    const int l_row = lane & 15, l_hk = (lane >> 4) * 8, d_r0 = (lane >> 4) * 8;
+    const int64_t col0 = (int64_t) blockIdx.x * kGfx12Cols;
+    const int64_t groups = p.w_cols / 32, steps = p.w_cols / kGfx12Depth;
+    const uintptr_t blob = p.blobs ? (uintptr_t) p.blobs[e] : (uintptr_t) (p.base + (size_t) e * p.stride);
+    MXGBytePtr w = reinterpret_cast<MXGBytePtr>(blob + p.w_off) + (col0 + tid) * (W4 ? groups * 17 : groups / 4 * 132);
+    const int a_lr = tid >> 2, q4 = tid & 3;
+    const bool a_ok = a_lr < tile_rows;
+    const int64_t arow = a_ok ? (p.ids ? (int64_t) p.ids[row_base + a_lr] : (int64_t) (row_base + a_lr)) : 0;
+    const auto* act = static_cast<const uint8_t*>(p.act);
+    const uint8_t* ac = act + arow * p.w_cols;
+    const uint8_t* as = act + scale_off(p.act_rows, p.w_cols) + arow * groups;
+
+    uint4 pa, pw[W4 ? 2 : 4];
+    float pas, pws[2];
+    const auto fetch = [&](int64_t s) {
+        pa = a_ok ? *reinterpret_cast<const uint4*>(ac + s * 64 + q4 * 16) : make_uint4(0u, 0u, 0u, 0u);
+        pas = a_ok && (q4 & 1) == 0 ? ue8m0_to_f32(as[s * 2 + (q4 >> 1)]) : 0.0f;
+        const auto load16 = [](MXGBytePtr at) {
+            const auto* q = reinterpret_cast<MXGPacked4Ptr>(at);
+            return make_uint4(q->v[0], q->v[1], q->v[2], q->v[3]);
+        };
+        if constexpr (W4) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                MXGBytePtr g = w + (s * 2 + k) * 17;
+                pw[k] = load16(g + 1);
+                pws[k] = ue8m0_to_f32(g[0]);
+            }
+        } else {
+            MXGBytePtr g = w + (s >> 1) * 132;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) pw[j] = load16(g + 4 + (s & 1) * 64 + j * 16);
+            pws[0] = ue8m0_to_f32(g[(s & 1) * 2]);
+            pws[1] = ue8m0_to_f32(g[(s & 1) * 2 + 1]);
+        }
+    };
+    const auto store = [&] {
+        *reinterpret_cast<uint4*>(&sa[a_lr][q4 * 16]) = pa;
+        if ((q4 & 1) == 0) sa_sc[a_lr][q4 >> 1] = pas;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            sw_sc[tid][k] = pws[k];
+            if constexpr (!W4) {
+                *reinterpret_cast<uint4*>(&sw[tid][k * 32]) = pw[k * 2];
+                *reinterpret_cast<uint4*>(&sw[tid][k * 32 + 16]) = pw[k * 2 + 1];
+                continue;
+            }
+            // the low nibbles are values 0..15 of the group, the high ones 16..31
+            const uint4 q = pw[k];
+            *reinterpret_cast<uint4*>(&sw[tid][k * 32]) = make_uint4(e2m1x4_to_e4m3x4(q.x), e2m1x4_to_e4m3x4(q.y),
+                                                                     e2m1x4_to_e4m3x4(q.z), e2m1x4_to_e4m3x4(q.w));
+            *reinterpret_cast<uint4*>(&sw[tid][k * 32 + 16]) =
+                make_uint4(e2m1x4_to_e4m3x4(q.x >> 4), e2m1x4_to_e4m3x4(q.y >> 4), e2m1x4_to_e4m3x4(q.z >> 4),
+                           e2m1x4_to_e4m3x4(q.w >> 4));
+        }
+    };
+
+    float acc[2][2][8] = {};
+    fetch(0);
+    store();
+    __syncthreads();
+    for (int64_t s = 0; s < steps; ++s) {
+        if (s + 1 < steps) fetch(s + 1);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            v8f32 d[2][2] = {};
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int ks = k * 32 + h * 16 + l_hk;
+#pragma unroll
+                for (int m = 0; m < 2; ++m)
+#pragma unroll
+                    for (int n = 0; n < 2; ++n)
+                        d[m][n] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(
+                            *reinterpret_cast<const v2i32_mx*>(&sa[m * 16 + l_row][ks]),
+                            *reinterpret_cast<const v2i32_mx*>(&sw[wn * 32 + n * 16 + l_row][ks]), d[m][n]);
+            }
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const float ws = sw_sc[wn * 32 + n * 16 + l_row][k];
+#pragma unroll
+                for (int m = 0; m < 2; ++m)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        acc[m][n][i] = fmaf(d[m][n][i], ws * sa_sc[m * 16 + d_r0 + i][k], acc[m][n][i]);
+            }
+        }
+        if (s + 1 < steps) {
+            __syncthreads();
+            store();
+            __syncthreads();
+        }
+    }
+
+    const int64_t oc = col0 + wn * 32 + l_row;
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int lr = m * 16 + d_r0 + i;
+            const int64_t dr = lr < tile_rows ? (p.dst_ids ? (int64_t) p.dst_ids[row_base + lr] : (int64_t) (row_base + lr)) : -1;
+            if constexpr (Relu2) {
+                float h[2];
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const float v = fmaxf(p.relu2_cap * tanhf(acc[m][n][i] / p.relu2_cap), 0.0f);
+                    h[n] = v * v;
+                }
+                // the 16 lanes of this half and their two columns are one 32-value MXFP8 group
+                float amax = fmaxf(h[0], h[1]);
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                if (dr < 0) continue;
+                const uint8_t sc = f32_to_ue8m0(amax);
+                const float inv = amax > 0.0f ? 1.0f / ue8m0_to_f32(sc) : 0.0f;
+                auto* codes = static_cast<uint8_t*>(p.relu2_act);
+                codes[dr * p.w_rows + oc] = f32_to_e4m3(h[0] * inv);
+                codes[dr * p.w_rows + oc + 16] = f32_to_e4m3(h[1] * inv);
+                if (l_row == 0) codes[scale_off(p.relu2_rows, p.w_rows) + dr * (p.w_rows / 32) + (oc >> 5)] = sc;
+            } else if (dr >= 0) {
+#pragma unroll
+                for (int n = 0; n < 2; ++n) p.dst[dr * p.ld_dst + oc + n * 16] = acc[m][n][i];
+            }
+        }
+    }
+#else
+    (void) p;
+#endif
+}
+
 bool is_gfx12_device() {
     static const bool v = []() {
         int dev = 0;
@@ -1120,21 +1286,34 @@ __global__ __launch_bounds__(64) void w4_wmma_gfx1101_kernel(Product p) {
 #endif
 }
 
-bool current_device_has_w4_wmma() {
+#endif
+
+enum class WmmaTarget { none, gfx1101, gfx120x };
+
+WmmaTarget current_wmma_target() {
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    if (cudaGetDevice(&device) != cudaSuccess) return WmmaTarget::none;
     // The active device can change with peer work; cache only a successful query for this thread's last device.
     thread_local int last_device = -1;
-    thread_local bool supported = false;
+    thread_local WmmaTarget target = WmmaTarget::none;
     if (device != last_device) {
         cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
-        supported = prop.warpSize == 32 && detail::is_gfx1101_arch(prop.gcnArchName);
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return WmmaTarget::none;
+        target = prop.warpSize != 32                        ? WmmaTarget::none
+                 : detail::is_gfx1101_arch(prop.gcnArchName) ? WmmaTarget::gfx1101
+                 : detail::is_gfx120x_arch(prop.gcnArchName) ? WmmaTarget::gfx120x
+                                                             : WmmaTarget::none;
         last_device = device;
     }
-    return supported;
+    return target;
 }
-#endif
+
+template <bool W4, bool Relu2>
+void launch_gfx12(const Product& p, void* stream) {
+    const int tiles = (W4 ? kBlockTokensW4 : kBlockTokens) / kGfx12Rows;
+    const dim3 grid((unsigned)(p.w_rows / kGfx12Cols), (unsigned)(p.blocks * tiles));
+    moe_mx_run_wmma_gfx12_kernel<W4, Relu2><<<grid, 128, 0, (cudaStream_t) stream>>>(p);
+}
 
 __global__ void moe_mxfp8_run_kernel(Product p) {
     const int64_t blk = blockIdx.y;
@@ -1249,25 +1428,41 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     if (t.n <= 0) return;
     write_table_kernel<<<1, (unsigned) t.n, 0, (cudaStream_t) stream>>>(t, dst);
 }
-#if defined(BASALT_MXFP4_WMMA_GFX1101)
 bool detail::try_run_w4_wmma(const Product& p, void* stream) {
-    if (!w4_wmma_eligible(p) || !current_device_has_w4_wmma()) return false;
-    const dim3 grid((unsigned)(p.w_rows / kW4WmmaCols), (unsigned)(p.blocks * kW4WmmaTiles));
-    w4_wmma_gfx1101_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(p);
+    if (!p.prefer_w4_wmma || !p.w_mxfp4) return false;
+    const WmmaTarget target = current_wmma_target();
+    if (target == WmmaTarget::gfx120x && w4_wmma_eligible(p, kW4Gfx12)) {
+        if (p.relu2_act) launch_gfx12<true, true>(p, stream);
+        else launch_gfx12<true, false>(p, stream);
+        return true;
+    }
+#if defined(BASALT_MXFP4_WMMA_GFX1101)
+    if (target == WmmaTarget::gfx1101 && w4_wmma_eligible(p, kW4Gfx1101)) {
+        const dim3 grid((unsigned)(p.w_rows / kW4WmmaCols), (unsigned)(p.blocks * kW4WmmaTiles));
+        w4_wmma_gfx1101_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(p);
+        return true;
+    }
+#endif
+    return false;
+}
+bool detail::try_run_relu2_mx8_wmma(const Product& p, void* stream) {
+    if (!relu2_mx8_wmma_eligible(p) || current_wmma_target() != WmmaTarget::gfx120x) return false;
+    launch_gfx12<false, true>(p, stream);
     return true;
 }
-#endif
+void detail::run_scalar(const Product& p, void* stream) {
+    const int64_t out_cols = p.swiglu ? (p.w_rows / 2) : p.w_rows;
+    dim3 grid((unsigned)((out_cols + 255) / 256), (unsigned) p.blocks);
+    moe_mxfp8_run_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+}
 void run(const Product& p, void* stream) {
     if (p.n <= 0 || p.blocks <= 0) return;
-#if defined(BASALT_MXFP4_WMMA_GFX1101)
-    if (p.prefer_w4_wmma && detail::try_run_w4_wmma(p, stream)) return;
-#endif
-    const int64_t out_cols = p.swiglu ? (p.w_rows / 2) : p.w_rows;
     if (p.w_mxfp4 || p.relu2_act != nullptr) {
-        dim3 grid((unsigned)((out_cols + 255) / 256), (unsigned) p.blocks);
-        moe_mxfp8_run_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+        if (!detail::try_run_w4_wmma(p, stream) && !detail::try_run_relu2_mx8_wmma(p, stream))
+            detail::run_scalar(p, stream);
         return;
     }
+    const int64_t out_cols = p.swiglu ? (p.w_rows / 2) : p.w_rows;
     if (is_gfx12_device() && (p.w_cols & 127) == 0) {
         if (p.blocks > p.n) {
             if (p.swiglu) {
