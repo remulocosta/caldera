@@ -66,7 +66,7 @@ struct alignas(64) MapArg {
 // Native dual-transpose FlashAttention-2 prompt kernel for HIP (RDNA4/RDNA3 WMMA, RDNA2 fdot2).
 // S^T = K * Q^T (M=16 keys, N=16 query rows, K=16 dims), O^T = V^T * P^T (M=16 dims, N=16 query rows, K=16 keys).
 // Each warp owns 16 (head, pos) rows with lane & 15 = query row, so softmax needs only one xor-16 shuffle.
-constexpr int kHipWarps = 8;
+constexpr int kHipWarps = 4;
 constexpr int kHipThreads = kHipWarps * 32;
 constexpr int kHipKeys = 32;
 constexpr int kHipSub = kHipKeys / 16;
@@ -198,6 +198,7 @@ __global__ void __launch_bounds__(kHipThreads, 2) attn_prompt_hip_kernel(const P
         const uint8_t* vbase_p = static_cast<const uint8_t*>(cache.v);
 #if defined(__gfx1200__) || defined(__gfx1201__)
         // four keys in a row of one 8-dim piece: their values go out as 8 bytes a dim
+        static_assert(kItems == 4, "the store below packs four keys a thread");
         const int c = tid & 15, j0 = (tid >> 4) * kItems;
         uint4 vv[kItems];
 #pragma unroll
