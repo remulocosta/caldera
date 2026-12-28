@@ -1,4 +1,5 @@
-// Direct gfx1101 W4A8 parity at the Mistral 5 routed projection shapes, with a double CPU oracle.
+// Direct WMMA parity against the scalar kernel and a double CPU oracle at the Mistral 5 shapes: the routed W4A8
+// projections (gfx1101, gfx120x) and the dense blocks' MXFP8 up product with the squared ReLU (gfx120x).
 #include "basalt/gpu/runtime.hpp"
 #include "prefill/moe_mxfp8_w4_dispatch.hpp"
 
@@ -73,11 +74,13 @@ struct Error {
 
 struct Fixture {
     const int n, k, groups, rows;
+    const bool mxfp4;
     const size_t stride, xscale;
     std::vector<uint8_t> weights, act;
     std::vector<int32_t> gather, scatter;
-    Fixture(int out, int in, bool up, bool extreme)
-        : n(out), k(in), groups(k / 32), rows(extreme ? 1 : kRows), stride((size_t)n * groups * 17),
+    Fixture(int out, int in, bool w4a8, bool up, bool extreme)
+        : n(out), k(in), groups(k / 32), rows(extreme ? 1 : kRows), mxfp4(w4a8),
+          stride(mxfp4 ? (size_t)n * groups * 17 : (size_t)n * (groups / 4) * 132),
           xscale(scale_offset(rows, k)), weights(kExperts * stride), act(mx::act_bytes(rows, k)), gather(rows),
           scatter(rows) {
         std::mt19937 rng(19);
@@ -98,9 +101,19 @@ struct Fixture {
             act[0] = 0x01;
             act[32] = 0x7e;
         } else {
-            for (size_t i = 0; i < weights.size(); i += 17) {
-                weights[i] = (uint8_t)(123 + rng() % 5);
-                for (int j = 1; j <= 16; ++j) weights[i + j] = (uint8_t)rng();
+            if (mxfp4) {
+                for (size_t i = 0; i < weights.size(); i += 17) {
+                    weights[i] = (uint8_t)(123 + rng() % 5);
+                    for (int j = 1; j <= 16; ++j) weights[i + j] = (uint8_t)rng();
+                }
+            } else {
+                for (size_t i = 0; i < weights.size(); i += 132) {   // 4 UE8M0 scales, then 128 E4M3 codes
+                    for (int j = 0; j < 4; ++j) weights[i + j] = (uint8_t)(120 + rng() % 5);
+                    for (int j = 4; j < 132; ++j) {
+                        const auto q = (uint8_t)rng();
+                        weights[i + j] = (q & 127) == 127 ? q - 1 : q;
+                    }
+                }
             }
             for (size_t i = 0; i < (size_t)rows * k; ++i) {
                 const auto q = (uint8_t)rng();
@@ -115,15 +128,16 @@ struct Fixture {
     }
     double dot(int row, int col) const {
         const int e = row < kSplit ? 0 : 2;
-        const auto* w = weights.data() + stride * e + (size_t)col * groups * 17;
+        const auto* w = weights.data() + stride * e + (size_t)col * (stride / n);
         const int ar = gather[row];
         double sum = 0;
         for (int g = 0; g < groups; ++g) {
-            const auto* wg = w + g * 17;
-            const int exp = int(wg[0]) + int(act[xscale + (size_t)ar * groups + g]) - 254;
+            const auto* wg = mxfp4 ? w + g * 17 : w + g / 4 * 132;
+            const int scale = mxfp4 ? wg[0] : wg[g % 4];
+            const int exp = scale + int(act[xscale + (size_t)ar * groups + g]) - 254;
             for (int i = 0; i < 32; ++i) {
-                const int code = (wg[1 + i % 16] >> (i / 16 * 4)) & 15;
-                sum += std::ldexp(fp4(code) * fp8(act[(size_t)ar * k + g * 32 + i]), exp);
+                const double v = mxfp4 ? fp4((wg[1 + i % 16] >> (i / 16 * 4)) & 15) : fp8(wg[4 + g % 4 * 32 + i]);
+                sum += std::ldexp(v * fp8(act[(size_t)ar * k + g * 32 + i]), exp);
             }
         }
         return sum;
@@ -136,8 +150,8 @@ double read_mx(const std::vector<uint8_t>& q, size_t off, int n, int row, int co
     return std::ldexp(fp8(q[(size_t)row * n + col]), int(scale) - 127);
 }
 
-void exercise(int n, int k, bool up, bool extreme) {
-    const Fixture f(n, k, up, extreme);
+void exercise(int n, int k, bool mxfp4, bool up, bool extreme) {
+    const Fixture f(n, k, mxfp4, up, extreme);
     const int split = std::min(kSplit, f.rows);
     Device<uint8_t> weights(f.weights), act(f.act), qout(mx::act_bytes(f.rows, n));
     Device<int32_t> bounds({0, split, split, f.rows}), off(kExperts + 1), gather(f.gather), scatter(f.scatter);
@@ -145,7 +159,10 @@ void exercise(int n, int k, bool up, bool extreme) {
     for (int e = 0; e < kExperts; ++e) table[e] = reinterpret_cast<unsigned long long>(weights.ptr + e * f.stride);
     Device<unsigned long long> blobs(table);
     Device<float> out((size_t)f.rows * n);
-    mx::plan_blocks_w4(bounds.ptr, kExperts, off.ptr, nullptr);
+    const auto plan = mxfp4 ? mx::plan_blocks_w4 : mx::plan_blocks;
+    const auto max_blocks = mxfp4 ? mx::max_blocks_w4 : mx::max_blocks;
+    const auto try_wmma = mxfp4 ? w4::try_run_w4_wmma : w4::try_run_relu2_mx8_wmma;
+    plan(bounds.ptr, kExperts, off.ptr, nullptr);
     ck(cudaGetLastError());
 
     mx::Product p;
@@ -158,69 +175,68 @@ void exercise(int n, int k, bool up, bool extreme) {
     p.ids = up ? gather.ptr : nullptr;
     p.bounds = bounds.ptr;
     p.blk_off = off.ptr;
-    p.blocks = mx::max_blocks_w4(f.rows, kExperts);
+    p.blocks = max_blocks(f.rows, kExperts);
     p.dst_ids = scatter.ptr;
-    p.w_mxfp4 = true;
+    p.w_mxfp4 = mxfp4;
+    p.prefer_w4_wmma = mxfp4;
     p.dst = out.ptr;
     p.ld_dst = n;
 
     auto launch = [&](bool wmma) {
-        p.prefer_w4_wmma = wmma;
-        if (wmma) {
-            require(w4::try_run_w4_wmma(p, nullptr), "expected a gfx1101 WMMA launch, not scalar fallback");
-        } else {
-            require(!w4::try_run_w4_wmma(p, nullptr), "scalar control unexpectedly selected WMMA");
-            mx::run(p, nullptr);
-        }
+        if (wmma) require(try_wmma(p, nullptr), "expected a WMMA launch, not scalar fallback");
+        else w4::run_scalar(p, nullptr);
         ck(cudaGetLastError());
     };
-    out.poison();
-    launch(false);
-    const auto scalar = out.get();
-    out.poison();
-    launch(true);
-    const auto wmma = out.get();
-    Error raw, cpu_scalar, cpu_wmma;
-    for (size_t i = 0; i < wmma.size(); ++i) raw.add(wmma[i], scalar[i]);
     const std::vector<int> probe_rows = extreme ? std::vector{0} : std::vector{0, 15, 16, 95, 96, 102, 103, 120};
-    for (int row : probe_rows) for (int col : {0, 14, 15, 16, 31, 32, n - 1}) {
-        const double ref = f.dot(row, col);
-        const size_t idx = (size_t)f.scatter[row] * n + col;
-        cpu_scalar.add(scalar[idx], ref);
-        cpu_wmma.add(wmma[idx], ref);
-    }
-    std::printf("W4A8 N=%d K=%d R=%d%s\n", n, k, f.rows, extreme ? " extreme paired scales" : "");
-    raw.report("FP32 WMMA vs scalar");
-    cpu_scalar.report("FP32 scalar vs double");
-    cpu_wmma.report("FP32 WMMA vs double");
-    require(raw.l2() < 2e-5 && cpu_scalar.max_rel < 1e-3 && cpu_wmma.max_rel < 1e-3, "FP32 parity");
-    if (extreme) {
-        // The deliberately tiny term is exactly representable but would pass the general relative tolerance alone.
-        require(cpu_scalar.max_abs == 0.0 && cpu_wmma.max_abs == 0.0, "extreme paired scales lost an exact term");
-        return;
-    }
-
+    std::printf("%s N=%d K=%d R=%d%s\n", mxfp4 ? "W4A8" : "MXFP8", n, k, f.rows, extreme ? " extreme paired scales" : "");
     // The same expert-2 row, relocated from a partial final tile into a one-row batch. Also cover base+stride
     // storage and the normal dispatcher (the preceding direct WMMA arm cannot silently run scalar).
     Device<int32_t> one_bounds({0, 0, 0, 1}), one_off(kExperts + 1), one_gather(std::vector{f.gather.back()});
-    Device<float> one(n);
-    one.poison();
     auto q = p;
     q.blobs = nullptr;
     q.base = weights.ptr;
     q.stride = f.stride;
     q.bounds = one_bounds.ptr;
     q.blk_off = one_off.ptr;
-    q.blocks = mx::max_blocks_w4(1, kExperts);
+    q.blocks = max_blocks(1, kExperts);
     q.ids = one_gather.ptr;
     q.dst_ids = nullptr;
-    q.dst = one.ptr;
-    mx::plan_blocks_w4(q.bounds, q.n, one_off.ptr, nullptr);
-    mx::run(q, nullptr);
-    ck(cudaGetLastError());
-    const auto relocated = one.get();
-    require(std::memcmp(relocated.data(), wmma.data() + (size_t)f.scatter.back() * n, n * sizeof(float)) == 0,
-            "FP32 row changed with batch width or tile position");
+    plan(q.bounds, q.n, one_off.ptr, nullptr);
+
+    if (mxfp4) {   // the plain FP32 epilogue
+        out.poison();
+        launch(false);
+        const auto scalar = out.get();
+        out.poison();
+        launch(true);
+        const auto wmma = out.get();
+        Error raw, cpu_scalar, cpu_wmma;
+        for (size_t i = 0; i < wmma.size(); ++i) raw.add(wmma[i], scalar[i]);
+        for (int row : probe_rows) for (int col : {0, 14, 15, 16, 31, 32, n - 1}) {
+            const double ref = f.dot(row, col);
+            const size_t idx = (size_t)f.scatter[row] * n + col;
+            cpu_scalar.add(scalar[idx], ref);
+            cpu_wmma.add(wmma[idx], ref);
+        }
+        raw.report("FP32 WMMA vs scalar");
+        cpu_scalar.report("FP32 scalar vs double");
+        cpu_wmma.report("FP32 WMMA vs double");
+        require(raw.l2() < 2e-5 && cpu_scalar.max_rel < 1e-3 && cpu_wmma.max_rel < 1e-3, "FP32 parity");
+        if (extreme) {
+            // The deliberately tiny term is exactly representable but would pass the general relative tolerance alone.
+            require(cpu_scalar.max_abs == 0.0 && cpu_wmma.max_abs == 0.0, "extreme paired scales lost an exact term");
+            return;
+        }
+
+        Device<float> one(n);
+        one.poison();
+        q.dst = one.ptr;
+        mx::run(q, nullptr);
+        ck(cudaGetLastError());
+        const auto relocated = one.get();
+        require(std::memcmp(relocated.data(), wmma.data() + (size_t)f.scatter.back() * n, n * sizeof(float)) == 0,
+                "FP32 row changed with batch width or tile position");
+    }
 
     if (!up) return;
     p.dst = nullptr;
@@ -257,7 +273,7 @@ void exercise(int n, int k, bool up, bool extreme) {
     q.relu2_act = one_q.ptr;
     q.relu2_rows = 1;
     q.relu2_cap = kCap;
-    require(w4::try_run_w4_wmma(q, nullptr), "expected WMMA for the relocated fused row");
+    require(try_wmma(q, nullptr), "expected WMMA for the relocated fused row");
     ck(cudaGetLastError());
     const auto one_sq = one_q.get();
     require(std::memcmp(one_sq.data(), sq_wmma.data() + (size_t)(f.rows - 1) * n, n) == 0 &&
@@ -277,16 +293,18 @@ int main() try {
     cudaDeviceProp prop{};
     ck(cudaGetDevice(&device));
     ck(cudaGetDeviceProperties(&prop, device));
-    if (!w4::is_gfx1101_arch(prop.gcnArchName)) {
-        std::puts("current GPU is not gfx1101: skipped");
+    const bool gfx120x = w4::is_gfx120x_arch(prop.gcnArchName);
+    if (!gfx120x && !w4::is_gfx1101_arch(prop.gcnArchName)) {
+        std::puts("current GPU is neither gfx1101 nor gfx120x: skipped");
         return 77;
     }
-    exercise(4096, 768, true, false);
-    exercise(768, 4096, false, false);
-    exercise(4096, 768, true, true);
-    std::puts("W4A8 parity passed");
+    exercise(4096, 768, true, true, false);
+    exercise(768, 4096, true, false, false);
+    exercise(4096, 768, true, true, true);
+    if (gfx120x) exercise(12288, 3072, false, true, false);
+    std::puts("WMMA parity passed");
     return 0;
 } catch (const std::exception& e) {
-    std::fprintf(stderr, "W4A8 parity failed: %s\n", e.what());
+    std::fprintf(stderr, "WMMA parity failed: %s\n", e.what());
     return 1;
 }
