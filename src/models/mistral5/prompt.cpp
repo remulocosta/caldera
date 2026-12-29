@@ -131,7 +131,11 @@ bool PromptPath::open_bounce(std::string& err) {
 }
 
 bool PromptPath::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
+    // The lowest priority: the HIP runtime maps the streams of one priority onto a few hardware queues, and a copy that lands on
+    // the compute stream's queue holds its launches back.
+    int prio_least = 0, prio_greatest = 0;
+    cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
+    if (cudaStreamCreateWithPriority(&copy_, cudaStreamNonBlocking, prio_least) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
