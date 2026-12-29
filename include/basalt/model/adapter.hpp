@@ -115,6 +115,7 @@ struct LoadRequest {
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
     bool spec_given = false;          ///< --spec passed on the command line (override automatic cutoffs)
     bool draft = false;               ///< run the drafter the pack carries, if any
+    bool reproducible = false;        ///< --reproducible: no choice rests on a measured time
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)

@@ -456,6 +456,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.spec = o.spec;
         lreq.spec_given = o.spec_given;
         lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
+        lreq.reproducible = o.reproducible;
         lreq.drafter_device = o.drafter_device;
         lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
         lreq.draft_experts = o.draft_experts;

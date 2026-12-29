@@ -7,6 +7,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -541,7 +542,14 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
-    (void) req;
+    uint64_t off_card = 0;
+    for (size_t l = 0; l < pack_.experts.size(); ++l)
+        for (int e = 0; e < pack_.geo.n_expert; ++e)
+            if (tier_->locate((int) l, e).dev == nullptr) off_card += pack_.experts[l].blob_bytes;
+    const double gbps = req.reproducible ? 0.0 : core::probe_h2d_gbps();
+    prompt_chunk_from_ = chunk_from_rows(off_card, gbps);
+    basalt::log::info("basalt mistral5", "prompt reads of more than %d rows run as chunks (%.1f GB of experts off the card, %.1f GB/s to it)",
+                      prompt_chunk_from_, (double) off_card / 1e9, gbps);
     if (dmap_) {   // the head's rows are on the card now
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
