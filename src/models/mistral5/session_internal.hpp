@@ -24,6 +24,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -182,6 +183,9 @@ public:
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    /// Pictures and the text around them in one read: the chunk path copies in the experts off the card once, not once a picture.
+    bool prefill_mixed_images() const override { return !file_prefill_windows(); }
+    int prefill_mixed_chunk_rows() const override { return kGridRows; }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override {
@@ -252,7 +256,9 @@ private:
     int chunk_from() const;
     bool file_prefill_windows() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                      std::span<const model::PrefillImageSpan> images = {});
+    bool mixed_rows(Work& w, std::span<const model::PrefillImageSpan> images, int rows, int64_t pos0, std::string& err);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
