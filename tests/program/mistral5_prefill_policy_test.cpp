@@ -21,6 +21,13 @@ static_assert(chunk_from_rows(40 * GB, 13.7) == 832);   // 2.9 s of copies
 static_assert(chunk_from_rows(4 * GB, 13.7) == 320);    // few experts off the card
 static_assert(chunk_from_rows(40 * GB, 0.5) == 2048);   // a riser
 
+using basalt::models::mistral5::read_sweeps;
+static_assert(read_sweeps(20355, 16384, 1) == 2);   // two wide chunks, each with its own copies
+static_assert(read_sweeps(20355, 8192, 3) == 1);    // three narrower ones that share them
+static_assert(read_sweeps(39239, 8192, 5) == 1);
+static_assert(read_sweeps(39239, 8192, 3) == 2);
+static_assert(read_sweeps(16384, 16384, 1) == 1);
+
 int main() {
     basalt::core::policy::ExpertCostParams cp;
     cp.h2d_gbps = 55.7;

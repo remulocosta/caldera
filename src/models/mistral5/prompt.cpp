@@ -13,6 +13,7 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prefill_policy.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -345,10 +346,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
-        const uint64_t spare = free_b > need ? free_b - need : 0;
-        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
-                                        (uint64_t) ((rows + rows_ - 1) / rows_)});
+        const auto pass_of = [&](int width) {
+            const uint64_t need = tier->free_floor() + work_bytes(width) + kMargin + 2 * (uint64_t) most * slot;
+            const uint64_t spare = free_b > need ? free_b - need : 0;
+            return (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (width * pass_row_bytes(g)),
+                                             (uint64_t) ((rows + width - 1) / width)});
+        };
+        pass = pass_of(rows_);
+        // The widest chunks can leave no room for a second one a pass. Half as wide, more of the read shares a pass, and
+        // the copies it saves cost more than the narrower products.
+        const int half = kMaxChunk / 2;
+        if (rows_ == kMaxChunk && read_sweeps(rows, half, pass_of(half)) < read_sweeps(rows, rows_, pass)) {
+            rows_ = fit_ = half;
+            pass = pass_of(half);
+        }
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = nullptr;

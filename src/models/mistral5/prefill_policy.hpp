@@ -42,4 +42,10 @@ inline int chunk_from_rows(uint64_t off_card_bytes, double gbps, const core::pol
     return kMost;
 }
 
+// How many times a read of `rows` copies in the experts off the card: once a pass of `pass` chunks of `width` rows.
+constexpr int read_sweeps(int rows, int width, int pass) {
+    const int chunks = (rows + width - 1) / width;
+    return (chunks + pass - 1) / pass;
+}
+
 }  // namespace basalt::models::mistral5
