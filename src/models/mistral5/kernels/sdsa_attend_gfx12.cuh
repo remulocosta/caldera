@@ -376,7 +376,8 @@ void attend_rows_gfx12_kernel(const float* __restrict__ q, int64_t ld_q,
 #pragma unroll
     for (int dt = 0; dt < 16; ++dt) acc[dt] = wmma_exec_guard(acc[dt]);
     const float lt = l_i + swap16_fi(l_i);
-    const float inv = (lt > 0.0f) ? (1.0f / lt) : 0.0f;
+    // Divide as attend_tiles_stage and merge_stage do: a product with the reciprocal rounds differently.
+    const float den = lt > 0.0f ? lt : INFINITY;
     float* op = out + ((size_t) r * heads + h0 + c) * kSdsaHeadDim;
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
@@ -386,8 +387,8 @@ void attend_rows_gfx12_kernel(const float* __restrict__ q, int64_t ld_q,
 #pragma unroll
         for (int q4 = 0; q4 < 4; ++q4) {
             *reinterpret_cast<float4*>(op + d_sub + 4 * q4) = make_float4(
-                ae[2 * q4 + 0] * inv, ao[2 * q4 + 0] * inv,
-                ae[2 * q4 + 1] * inv, ao[2 * q4 + 1] * inv);
+                ae[2 * q4 + 0] / den, ao[2 * q4 + 0] / den,
+                ae[2 * q4 + 1] / den, ao[2 * q4 + 1] / den);
         }
     }
 #else
