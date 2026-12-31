@@ -16,6 +16,7 @@ class Qwen(Dialect):
     video_pad = "<|video_pad|>"
     video_marker = "<|vision_start|><|video_pad|><|vision_end|>"
     grammar_bans_thinking = True        # a prompt with thinking off already holds its <think></think>
+    forced_call_ends_reply = True       # forced to one tool, the model can write that call again
     # chat_template.jinja: tools and several calls per turn, the efforts xhigh/medium/low, a leading system turn,
     # and `preserve_thinking`
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

@@ -325,6 +325,51 @@ class Responses(Base):
         self.assertEqual(self.engine.prompts, [])
 
 
+class QwenForcing(unittest.TestCase):
+    """A named choice on the Qwen dialects is one call: the model can go on to write the same call again."""
+
+    def test_a_named_choice_is_one_call(self):
+        from serve.models.qwen import Qwen
+        from serve.models.qwen4 import Qwen4
+        again = "\n<tool_call>\n<function=search>\n" + ARGS
+
+        class QwenTok(ByteTokenizer):
+            SPECIALS = list(dict.fromkeys(ByteTokenizer.SPECIALS +
+                                          ["<think>", "</think>", "<tool_call>", "</tool_call>"]))
+
+        class Repeats(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                opened = self.tok.decode(ids)
+                out = "Look it up.</think>\n\n"          # the forced opening follows in a second pass
+                if opened.endswith("<function=search>\n"):
+                    out = ARGS + again
+                elif opened.endswith("<tool_call>\n"):
+                    out = "<function=search>\n" + ARGS + again
+                for t in self.tok.encode(out + "<|im_end|>", parse_special=True)[:max_new]:
+                    if cancel.is_set():
+                        return
+                    yield t
+
+        tools = [t["function"] for t in FN]
+        for dialect in (Qwen(), Qwen4()):
+            tok = QwenTok()
+            svc = Service(Repeats(tok, "x", max_context=32768), tok, TEMPLATE, dialect=dialect)
+            for choice, count in (({"type": "function", "function": {"name": "search"}}, 1), ("required", 2)):
+                for thinking in (True, False):
+                    for stream in (True, False):
+                        with self.subTest(dialect=type(dialect).__name__, choice=choice, thinking=thinking,
+                                          stream=stream):
+                            offered, force = forced_call(choice, tools, dialect.forced_opening)
+                            prompt = "2+2?" if thinking else "2+2?" + force   # without thinking the prompt ends with it
+                            out = list(svc.run(tok.encode(prompt, parse_special=True), thinking, offered, 600, {},
+                                               threading.Event(), force=force, stream_tools=stream))
+                            evs = [e for kind, e in out if kind == "event"]
+                            self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"],
+                                             [{"q": "2+2"}] * count)
+                            self.assertEqual("".join(e.text for e in evs if e.kind == "content").strip(), "")
+                            self.assertEqual(out[-1][1]["finish"], "stop")
+
+
 class Mistral5Forcing(unittest.TestCase):
     """A named choice on Mistral 5 is one call: the model can go on to write the same call again and again."""
 
